@@ -1607,4 +1607,34 @@ mod tests {
             .expect("memory access")
             .order()
     }
+
+    #[test]
+    fn rdsspd_and_rdsspq_lift_as_nops_without_writing_destination_or_flags() {
+        for bytes in [
+            &[0xf3, 0x0f, 0x1e, 0xc8][..],       // rdsspd eax
+            &[0xf3, 0x48, 0x0f, 0x1e, 0xc8][..], // rdsspq rax
+        ] {
+            let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::AMD);
+            let instruction = decoder.decode();
+            assert!(matches!(
+                instruction.code(),
+                iced_x86::Code::Rdsspd_r32 | iced_x86::Code::Rdsspq_r64
+            ));
+            let blocks = [DecodedBlock::new(
+                core::slice::from_ref(&instruction),
+                BlockEntry::Primary,
+            )];
+            let ir = match lift(GuestMode::X86_64, options(), &blocks) {
+                Ok(ir) => ir,
+                Err(err) => panic!("lift failed for {:?}: {err:?}", instruction.code()),
+            };
+            let opcodes: Vec<_> = ir.instructions().map(|(_, inst)| inst.opcode()).collect();
+            assert!(
+                opcodes.is_empty(),
+                "expected no-op IR for {:?}, got {opcodes:?}:\n{}",
+                instruction.code(),
+                ir.display()
+            );
+        }
+    }
 }
