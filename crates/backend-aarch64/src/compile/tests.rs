@@ -6290,6 +6290,174 @@ fn production_entry_executes_runtime_abi() {
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn rdsspd_and_rdsspq_preserve_destination_and_flags_when_executed() {
+    use runtime::context::Gpr;
+
+    let run_block = |bytes: &[u8], init: &dyn Fn(&mut GuestContext)| -> GuestContext {
+        let output = compile_request(
+            bytes,
+            CompileRequest::new(0x1000).with_budget(BlockBudget {
+                instruction_limit: 16,
+                block_limit: 1,
+            }),
+        );
+        let code_bytes = core::mem::size_of_val(output.code_words());
+        let stubs = super::RuntimeStubs::new(HostFeatures::empty());
+        let stub_bytes = core::mem::size_of_val(stubs.words());
+        let memory = unsafe {
+            // SAFETY: the mapping is released before `run_block` returns.
+            libc::mmap(
+                core::ptr::null_mut(),
+                code_bytes,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        let stub_memory = unsafe {
+            // SAFETY: the mapping is released before `run_block` returns.
+            libc::mmap(
+                core::ptr::null_mut(),
+                stub_bytes,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(stub_memory, libc::MAP_FAILED);
+        unsafe {
+            // SAFETY: MAP_JIT permits writes while the per-thread write gate is disabled.
+            pthread_jit_write_protect_np(0);
+            core::ptr::copy_nonoverlapping(
+                output.code_words().as_ptr(),
+                memory.cast(),
+                output.code_words().len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                stubs.words().as_ptr(),
+                stub_memory.cast(),
+                stubs.words().len(),
+            );
+            sys_icache_invalidate(memory.cast_const(), code_bytes);
+            sys_icache_invalidate(stub_memory.cast_const(), stub_bytes);
+            pthread_jit_write_protect_np(1);
+        }
+
+        let entry = unsafe {
+            // SAFETY: `memory` contains one complete AArch64 block using the runtime entry ABI.
+            core::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(*mut GuestContext) -> u64>(
+                memory,
+            )
+        };
+        let mut guest_stack = [0_u64; 32];
+        guest_stack[24] = 0x9000;
+        let stack_top = core::ptr::addr_of_mut!(guest_stack[24]) as u64;
+        let ret_cache = [0_u64; 16];
+        let mut callret = [0_u64; 64];
+        let callret_base = callret.as_mut_ptr() as u64;
+        let callret_end = callret_base + core::mem::size_of_val(&callret) as u64;
+        let mut context = GuestContext::default();
+        let stub_base = stub_memory as u64;
+        context.rip = 0x1000;
+        context.gpr[Gpr::Rsp.index()] = stack_top;
+        context.runtime.ret_cache_ptr = ret_cache.as_ptr() as u64;
+        context.runtime.ret_cache_mask = 0;
+        context.runtime.callret_stack_ptr = callret_end;
+        context.runtime.callret_stack_base = callret_base;
+        context.runtime.callret_stack_guard_start = callret_base;
+        context.runtime.callret_stack_end = callret_end;
+        context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
+        context.runtime.jit_native_exit_entry = stubs.native_exit_entry(stub_base);
+        context.runtime.jit_return_miss_entry = stubs.return_miss_entry(stub_base);
+        context.runtime.jit_return_entry = stubs.return_entry(stub_base);
+        context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
+        context.backend.native_jump_entry = stubs.native_jump_entry(stub_base);
+        context.backend.jit_return_cache_entry = stubs.return_cache_entry(stub_base);
+        context.backend.jit_return_lookup_entry = stubs.return_lookup_entry(stub_base);
+        context.backend.jit_link_miss_entry = stubs.link_miss_entry(stub_base);
+        init(&mut context);
+
+        let result = unsafe {
+            // SAFETY: the generated block receives a valid mutable guest context.
+            entry(&mut context)
+        };
+        assert_eq!(result, encode_host_exit());
+        assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Ret));
+
+        unsafe {
+            // SAFETY: both mappings were created above with these exact sizes.
+            assert_eq!(libc::munmap(memory, code_bytes), 0);
+            assert_eq!(libc::munmap(stub_memory, stub_bytes), 0);
+        }
+        context
+    };
+
+    // mov rax, -1 ; rdsspq rax ; ret -> rax remains 0xFFFFFFFFFFFFFFFF
+    let ctx = run_block(
+        &[
+            0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // mov rax, -1
+            0xf3, 0x48, 0x0f, 0x1e, 0xc8, // rdsspq rax
+            0xc3, // ret
+        ],
+        &|_| {},
+    );
+    assert_eq!(ctx.gpr[0], 0xffff_ffff_ffff_ffff);
+
+    // mov eax, -1 ; rdsspd eax ; ret -> rax remains 0x00000000FFFFFFFF
+    let ctx = run_block(
+        &[
+            0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax, -1
+            0xf3, 0x0f, 0x1e, 0xc8, // rdsspd eax
+            0xc3, // ret
+        ],
+        &|_| {},
+    );
+    assert_eq!(ctx.gpr[0], 0x0000_0000_ffff_ffff);
+
+    // preset rax = 0x1122334455667788 ; rdsspd eax ; ret -> upper and lower 32 bits remain untouched
+    let ctx = run_block(
+        &[
+            0xf3, 0x0f, 0x1e, 0xc8, // rdsspd eax
+            0xc3, // ret
+        ],
+        &|c| c.gpr[0] = 0x1122_3344_5566_7788,
+    );
+    assert_eq!(ctx.gpr[0], 0x1122_3344_5566_7788);
+
+    // xor eax, eax ; rdsspq rax ; test rax, rax ; ret -> rax == 0 and ZF == 1
+    let ctx = run_block(
+        &[
+            0x31, 0xc0, // xor eax, eax
+            0xf3, 0x48, 0x0f, 0x1e, 0xc8, // rdsspq rax
+            0x48, 0x85, 0xc0, // test rax, rax
+            0xc3, // ret
+        ],
+        &|c| c.gpr[0] = 0xdead_beef,
+    );
+    assert_eq!(ctx.gpr[0], 0);
+    assert_ne!(ctx.reconstruct_rflags() & (1 << 6), 0);
+
+    // rdsspd / rdsspq also preserve pre-existing flags.
+    let ctx = run_block(
+        &[
+            0xf3, 0x48, 0x0f, 0x1e, 0xc8, // rdsspq rax
+            0xf3, 0x0f, 0x1e, 0xc8, // rdsspd eax
+            0xc3, // ret
+        ],
+        &|c| {
+            c.gpr[0] = 0xdead_beef_cafe_babe;
+            c.set_rflags(0xa97);
+        },
+    );
+    assert_eq!(ctx.gpr[0], 0xdead_beef_cafe_babe);
+    assert_eq!(ctx.reconstruct_rflags() & 0x8d5, 0xa97 & 0x8d5);
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 unsafe extern "C" {
     fn pthread_jit_write_protect_np(enabled: libc::c_int);
     fn sys_icache_invalidate(start: *const libc::c_void, len: usize);
