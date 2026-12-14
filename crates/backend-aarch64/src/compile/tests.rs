@@ -8841,6 +8841,69 @@ fn audit_regressions_native_execution_afp_and_performance() {
         )),
         777.0_f64
     );
+
+    // Live M3 Max verification of all 8 SSE CMPSD predicates (0..8) with scalar NEON fcm*:
+    // verify exact lane-0 mask, upper-lane preservation, MXCSR.IE, and preserved CF across CMPSD.
+    let pairs: &[(u64, u64)] = &[
+        (1.0_f64.to_bits(), 2.0_f64.to_bits()),
+        (2.0_f64.to_bits(), 1.0_f64.to_bits()),
+        (1.5_f64.to_bits(), 1.5_f64.to_bits()),
+        (0.0_f64.to_bits(), (-0.0_f64).to_bits()),
+        (0x7ff8_0000_0000_0001_u64, 1.0_f64.to_bits()), // qNaN, 1.0
+        (0x7ff0_0000_0000_0001_u64, 1.0_f64.to_bits()), // sNaN, 1.0
+    ];
+    for imm in 0_u8..8 {
+        // stc; cmpsd xmm0, xmm1, imm; setc al; ret
+        let code = [0xf9, 0xf2, 0x0f, 0xc2, 0xc1, imm, 0x0f, 0x92, 0xc0, 0xc3];
+        for &(a_bits, b_bits) in pairs {
+            let a = f64::from_bits(a_bits);
+            let b = f64::from_bits(b_bits);
+            let a_nan = a.is_nan();
+            let b_nan = b.is_nan();
+            let any_nan = a_nan || b_nan;
+            let any_snan = (a_nan && (a_bits & (1_u64 << 51)) == 0)
+                || (b_nan && (b_bits & (1_u64 << 51)) == 0);
+            let expected_true = match imm {
+                0 => !any_nan && a == b,
+                1 => !any_nan && a < b,
+                2 => !any_nan && a <= b,
+                3 => any_nan,
+                4 => any_nan || a != b,
+                5 => any_nan || !(a < b),
+                6 => any_nan || !(a <= b),
+                7 => !any_nan,
+                _ => unreachable!(),
+            };
+            let signaling = matches!(imm, 1 | 2 | 5 | 6);
+            let expected_ie = u32::from(any_snan || (signaling && any_nan));
+            let ctx = run_code(
+                &code,
+                HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::FLAGM,
+                perf_opts,
+                &|c: &mut GuestContext| {
+                    c.mxcsr = 0x1f80;
+                    c.xmm[0][0..8].copy_from_slice(&a_bits.to_le_bytes());
+                    c.xmm[0][8..16].copy_from_slice(&0xfeed_face_1234_5678_u64.to_le_bytes());
+                    c.xmm[1][0..8].copy_from_slice(&b_bits.to_le_bytes());
+                    c.xmm[1][8..16].copy_from_slice(&0x7ff0_0000_0000_0001_u64.to_le_bytes());
+                },
+            );
+            let got_lo = u64::from_le_bytes(ctx.xmm[0][0..8].try_into().unwrap_or([0; 8]));
+            let got_hi = u64::from_le_bytes(ctx.xmm[0][8..16].try_into().unwrap_or([0; 8]));
+            assert_eq!(
+                got_lo,
+                if expected_true { u64::MAX } else { 0 },
+                "CMPSD imm={imm} mask mismatch for ({a_bits:#x}, {b_bits:#x})"
+            );
+            assert_eq!(got_hi, 0xfeed_face_1234_5678_u64, "CMPSD upper lane clobbered");
+            assert_eq!(
+                ctx.mxcsr & 1,
+                expected_ie,
+                "CMPSD imm={imm} MXCSR.IE mismatch for ({a_bits:#x}, {b_bits:#x})"
+            );
+            assert_eq!(ctx.gpr[0] & 0xff, 1, "CMPSD imm={imm} must preserve CF");
+        }
+    }
 }
 
 #[test]
@@ -9016,5 +9079,30 @@ fn apple_silicon_afp_rpres_elides_fpsr_guard_and_nep_round_cvt() {
         count_ins(afp.code_words()),
         0,
         "expected 0 INS for roundsd/cvtsd2ss/cvtss2sd/cvtsi2sd under FPCR.NEP"
+    );
+
+    // Verify CMPLTSD/CMPLTSS/CMPEQSD do not clobber NZCV (zero MRS/MSR NZCV around live flags).
+    let cmp_with_live_flags = &[
+        0x48, 0x01, 0xd8, // add rax, rbx (live NZCV across cmpltsd/cmpltss)
+        0xf2, 0x0f, 0xc2, 0xc1, 0x01, // cmpltsd xmm0, xmm1
+        0xf3, 0x0f, 0xc2, 0xd3, 0x01, // cmpltss xmm2, xmm3
+        0xf2, 0x0f, 0xc2, 0xc1, 0x00, // cmpeqsd xmm0, xmm1
+        0x0f, 0x92, 0xc0, // setc al
+        0xc3,
+    ];
+    let cmp_out = compile_with(
+        cmp_with_live_flags,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::FLAGM,
+        opts,
+    );
+    let nzcv_sysregs = cmp_out
+        .code_words()
+        .iter()
+        .filter(|&&w| (w & 0xFFDF_FFE0) == 0xD51B_4200) // MRS/MSR NZCV
+        .count();
+    assert_eq!(
+        nzcv_sysregs, 0,
+        "scalar FP mask compare must not emit MRS/MSR NZCV"
     );
 }

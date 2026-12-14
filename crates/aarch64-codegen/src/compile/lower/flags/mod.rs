@@ -344,18 +344,12 @@ impl LowerCtx<'_, '_, '_> {
             .features
             .contains(Aarch64Features::FLAGM)
         {
-            let checkpoint = self.scratch.checkpoint();
-            let saved = self.scratch.take()?;
-            jit!(self.writer(); mrs X(saved.index()), S3_3_C4_C2_0)?;
+            // ARMv8.4 SETF8/SETF16 update N, Z, and V while leaving C unchanged.
             match size {
                 IntegerSize::I8 => jit!(self.writer(); setf8 W(value.index()))?,
                 IntegerSize::I16 => jit!(self.writer(); setf16 W(value.index()))?,
                 IntegerSize::I32 | IntegerSize::I64 => unreachable!(),
             }
-            self.emitter
-                .writer
-                .emit_word(enc::rmif(saved.index().into(), 28, 0b0010))?;
-            self.scratch.restore(checkpoint);
             return Ok(());
         }
 

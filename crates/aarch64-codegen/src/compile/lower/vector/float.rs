@@ -1342,13 +1342,101 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let operation = FpMaskCompareOp::decode(self.aux())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        let size = operation.size();
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
-        self.check_fp_inputs(operation.size(), &[lhs, rhs], 1)?;
+        self.check_fp_inputs(size, &[lhs, rhs], 1)?;
         let predicate = operation.predicate();
-        emit_compare(self.writer(), operation.size(), predicate.kind(), lhs, rhs)?;
-        let mask = self.scratch.take()?;
-        emit_relation_mask(self.writer(), operation.size(), predicate.relation(), mask)?;
+        let relation = predicate.relation();
+        let mask = self.vector_scratch.take()?;
+
+        // Lower scalar FP mask compares using Advanced SIMD scalar FCMEQ/FCMGE/FCMGT
+        // so PSTATE.NZCV is never clobbered (avoiding MRS/MSR NZCV around CMPSS/CMPSD)
+        // and the mask stays in the SIMD domain without GPR transfers.
+        match (predicate.kind(), relation) {
+            (FpCompareKind::Quiet, FpRelation::Oeq) => {
+                emit_scalar_eq(self.writer(), size, mask, lhs, rhs)?;
+            }
+            (FpCompareKind::Quiet, FpRelation::Une) => {
+                emit_scalar_eq(self.writer(), size, mask, lhs, rhs)?;
+                jit!(self.writer(); not V(mask.index()).b16, V(mask.index()).b16)?;
+            }
+            (FpCompareKind::Quiet, FpRelation::Ord | FpRelation::Uno) => {
+                let work = self.vector_scratch.take()?;
+                emit_scalar_eq(self.writer(), size, work, lhs, lhs)?;
+                emit_scalar_eq(self.writer(), size, mask, rhs, rhs)?;
+                jit!(self.writer();
+                    and V(mask.index()).b16, V(work.index()).b16, V(mask.index()).b16
+                )?;
+                if relation == FpRelation::Uno {
+                    jit!(self.writer(); not V(mask.index()).b16, V(mask.index()).b16)?;
+                }
+            }
+            (FpCompareKind::Quiet, FpRelation::False | FpRelation::True) => {
+                emit_scalar_eq(self.writer(), size, mask, lhs, lhs)?;
+                emit_scalar_eq(self.writer(), size, mask, rhs, rhs)?;
+                if self.needed(result) {
+                    if relation == FpRelation::False {
+                        jit!(self.writer(); movi V(mask.index()).b16, #0)?;
+                    } else {
+                        jit!(self.writer(); movi V(mask.index()).b16, #0xff)?;
+                    }
+                }
+            }
+            (FpCompareKind::Signaling, FpRelation::False | FpRelation::True) => {
+                emit_scalar_gt(self.writer(), size, mask, lhs, rhs)?;
+                if self.needed(result) {
+                    if relation == FpRelation::False {
+                        jit!(self.writer(); movi V(mask.index()).b16, #0)?;
+                    } else {
+                        jit!(self.writer(); movi V(mask.index()).b16, #0xff)?;
+                    }
+                }
+            }
+            (FpCompareKind::Signaling, FpRelation::Oeq | FpRelation::Une) => {
+                let work = self.vector_scratch.take()?;
+                emit_scalar_ge(self.writer(), size, work, lhs, rhs)?;
+                emit_scalar_ge(self.writer(), size, mask, rhs, lhs)?;
+                jit!(self.writer();
+                    and V(mask.index()).b16, V(work.index()).b16, V(mask.index()).b16
+                )?;
+                if relation == FpRelation::Une {
+                    jit!(self.writer(); not V(mask.index()).b16, V(mask.index()).b16)?;
+                }
+            }
+            (FpCompareKind::Signaling, _) => {
+                let work = matches!(
+                    relation,
+                    FpRelation::Ord | FpRelation::Uno | FpRelation::One | FpRelation::Ueq
+                )
+                .then(|| self.vector_scratch.take())
+                .transpose()?;
+                emit_scalar_relation(self.writer(), size, relation, mask, lhs, rhs, work)?;
+            }
+            (FpCompareKind::Quiet, _) => {
+                // Rare AVX quiet ordered/unordered relations: preserve FPSR across
+                // signaling FCMGT/FCMGE and observe only sNaN/denormal via FCMEQ.
+                let gpr_checkpoint = self.scratch.checkpoint();
+                let prior_fpsr = self.scratch.take()?;
+                let compare_fpsr = self.scratch.take()?;
+                jit!(self.writer();
+                    mrs X(prior_fpsr.index()), S3_3_C4_C4_1;
+                    bic W(compare_fpsr.index()), W(prior_fpsr.index()), #1;
+                    msr S3_3_C4_C4_1, X(compare_fpsr.index())
+                )?;
+                let work = self.vector_scratch.take()?;
+                emit_scalar_eq(self.writer(), size, work, lhs, lhs)?;
+                emit_scalar_eq(self.writer(), size, mask, rhs, rhs)?;
+                jit!(self.writer();
+                    mrs X(compare_fpsr.index()), S3_3_C4_C4_1;
+                    orr W(compare_fpsr.index()), W(prior_fpsr.index()), W(compare_fpsr.index())
+                )?;
+                emit_scalar_relation(self.writer(), size, relation, mask, lhs, rhs, Some(work))?;
+                jit!(self.writer(); msr S3_3_C4_C4_1, X(compare_fpsr.index()))?;
+                self.scratch.restore(gpr_checkpoint);
+            }
+        }
+
         if !self.needed(result) {
             return Ok(());
         }
@@ -1357,9 +1445,9 @@ impl LowerCtx<'_, '_, '_> {
         if dst != lhs {
             emit_move(self.writer(), dst, lhs)?;
         }
-        match operation.size() {
-            FpSize::F32 => jit!(self.writer(); ins V(dst.index()).s[0], W(mask.index()))?,
-            FpSize::F64 => jit!(self.writer(); ins V(dst.index()).d[0], X(mask.index()))?,
+        match size {
+            FpSize::F32 => jit!(self.writer(); ins V(dst.index()).s[0], V(mask.index()).s[0])?,
+            FpSize::F64 => jit!(self.writer(); ins V(dst.index()).d[0], V(mask.index()).d[0])?,
         }
         self.finish_vector(dst, spill)
     }
@@ -2045,44 +2133,116 @@ fn emit_compare(
     Ok(())
 }
 
-macro_rules! relation_mask {
-    ($writer:expr, $relation:expr, $register:ident, $zero:ident, $dst:expr) => {
-        match $relation {
-            FpRelation::Oeq => jit!($writer; csetm $register($dst), eq)?,
-            FpRelation::Olt => jit!($writer; csetm $register($dst), lo)?,
-            FpRelation::Ole => jit!($writer; csetm $register($dst), ls)?,
-            FpRelation::Uno => jit!($writer; csetm $register($dst), vs)?,
-            FpRelation::Une => jit!($writer; csetm $register($dst), ne)?,
-            FpRelation::Uge => jit!($writer; csetm $register($dst), hs)?,
-            FpRelation::Ugt => jit!($writer; csetm $register($dst), hi)?,
-            FpRelation::Ord => jit!($writer; csetm $register($dst), vc)?,
-            FpRelation::Ueq => jit!($writer;
-                csetm $register($dst), eq;
-                csinv $register($dst), $register($dst), $zero, vc
-            )?,
-            FpRelation::Ult => jit!($writer; csetm $register($dst), lt)?,
-            FpRelation::Ule => jit!($writer; csetm $register($dst), le)?,
-            FpRelation::False => jit!($writer; mov $register($dst), $zero)?,
-            FpRelation::One => jit!($writer;
-                csetm $register($dst), ne;
-                csel $register($dst), $register($dst), $zero, vc
-            )?,
-            FpRelation::Oge => jit!($writer; csetm $register($dst), ge)?,
-            FpRelation::Ogt => jit!($writer; csetm $register($dst), gt)?,
-            FpRelation::True => jit!($writer; mvn $register($dst), $zero)?,
-        }
-    };
+fn emit_scalar_eq(
+    writer: &mut CodeWriter<'_>,
+    size: FpSize,
+    dst: VectorRegister,
+    lhs: VectorRegister,
+    rhs: VectorRegister,
+) -> Result<(), CompileError> {
+    let sz = u32::from(size == FpSize::F64);
+    writer.emit_word(enc::fcmeq_scalar(
+        sz,
+        dst.index().into(),
+        lhs.index().into(),
+        rhs.index().into(),
+    ))?;
+    Ok(())
 }
 
-fn emit_relation_mask(
+fn emit_scalar_ge(
+    writer: &mut CodeWriter<'_>,
+    size: FpSize,
+    dst: VectorRegister,
+    lhs: VectorRegister,
+    rhs: VectorRegister,
+) -> Result<(), CompileError> {
+    let sz = u32::from(size == FpSize::F64);
+    writer.emit_word(enc::fcmge_scalar(
+        sz,
+        dst.index().into(),
+        lhs.index().into(),
+        rhs.index().into(),
+    ))?;
+    Ok(())
+}
+
+fn emit_scalar_gt(
+    writer: &mut CodeWriter<'_>,
+    size: FpSize,
+    dst: VectorRegister,
+    lhs: VectorRegister,
+    rhs: VectorRegister,
+) -> Result<(), CompileError> {
+    let sz = u32::from(size == FpSize::F64);
+    writer.emit_word(enc::fcmgt_scalar(
+        sz,
+        dst.index().into(),
+        lhs.index().into(),
+        rhs.index().into(),
+    ))?;
+    Ok(())
+}
+
+fn emit_scalar_relation(
     writer: &mut CodeWriter<'_>,
     size: FpSize,
     relation: FpRelation,
-    dst: Gpr,
+    dst: VectorRegister,
+    lhs: VectorRegister,
+    rhs: VectorRegister,
+    work: Option<VectorRegister>,
 ) -> Result<(), CompileError> {
-    match size {
-        FpSize::F32 => relation_mask!(writer, relation, W, WZR, dst.index()),
-        FpSize::F64 => relation_mask!(writer, relation, X, XZR, dst.index()),
+    match relation {
+        FpRelation::Oeq => emit_scalar_eq(writer, size, dst, lhs, rhs)?,
+        FpRelation::Olt => emit_scalar_gt(writer, size, dst, rhs, lhs)?,
+        FpRelation::Ole => emit_scalar_ge(writer, size, dst, rhs, lhs)?,
+        FpRelation::Uno | FpRelation::Ord => {
+            let work = work.unwrap_or_else(|| unreachable!("Ord/Uno requires scratch vector"));
+            emit_scalar_ge(writer, size, work, lhs, rhs)?;
+            emit_scalar_gt(writer, size, dst, rhs, lhs)?;
+            jit!(writer;
+                orr V(dst.index()).b16, V(work.index()).b16, V(dst.index()).b16
+            )?;
+            if relation == FpRelation::Uno {
+                jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+            }
+        }
+        FpRelation::Une => {
+            emit_scalar_eq(writer, size, dst, lhs, rhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::Uge => {
+            emit_scalar_gt(writer, size, dst, rhs, lhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::Ugt => {
+            emit_scalar_ge(writer, size, dst, rhs, lhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::Ueq | FpRelation::One => {
+            let work = work.unwrap_or_else(|| unreachable!("Ueq/One requires scratch vector"));
+            emit_scalar_gt(writer, size, work, lhs, rhs)?;
+            emit_scalar_gt(writer, size, dst, rhs, lhs)?;
+            jit!(writer;
+                orr V(dst.index()).b16, V(work.index()).b16, V(dst.index()).b16
+            )?;
+            if relation == FpRelation::Ueq {
+                jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+            }
+        }
+        FpRelation::Ult => {
+            emit_scalar_ge(writer, size, dst, lhs, rhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::Ule => {
+            emit_scalar_gt(writer, size, dst, lhs, rhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::False => jit!(writer; movi V(dst.index()).b16, #0)?,
+        FpRelation::Oge => emit_scalar_ge(writer, size, dst, lhs, rhs)?,
+        FpRelation::Ogt => emit_scalar_gt(writer, size, dst, lhs, rhs)?,
+        FpRelation::True => jit!(writer; movi V(dst.index()).b16, #0xff)?,
     }
     Ok(())
 }

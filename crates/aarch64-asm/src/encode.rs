@@ -1846,6 +1846,21 @@ pub fn fcmgt_vec(q: u32, sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline(always)]
+pub fn fcmeq_scalar(sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x5E20E400 | ((sz & 1) << 22) | (r(rm) << 16) | (r(rn) << 5) | r(rd)
+}
+
+#[inline(always)]
+pub fn fcmge_scalar(sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x7E20E400 | ((sz & 1) << 22) | (r(rm) << 16) | (r(rn) << 5) | r(rd)
+}
+
+#[inline(always)]
+pub fn fcmgt_scalar(sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x7EA0E400 | ((sz & 1) << 22) | (r(rm) << 16) | (r(rn) << 5) | r(rd)
+}
+
+#[inline(always)]
 pub fn fmax_vec(q: u32, sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
     (q << 30) | 0x0E20F400 | ((sz & 1) << 22) | (r(rm) << 16) | (r(rn) << 5) | r(rd)
 }

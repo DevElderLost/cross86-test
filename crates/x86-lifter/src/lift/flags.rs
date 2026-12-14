@@ -480,11 +480,11 @@ impl FlagState {
         rhs: ValueId,
         ty: Type,
     ) -> Result<ValueId, LiftError> {
-        let saved = block.load_nzcv(source)?;
+        let saved = block.nzcv_select(source, NzcvCondition::CarrySet)?;
         let saved = block.zero_extend(source, saved, Type::I64)?;
         let inverted = self.cf_inverted;
         let value = self.add(block, source, lhs, rhs, ty)?;
-        let control = RmifControl::new(28, 0b0010)
+        let control = RmifControl::new(63, 0b0010)
             .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
         block.rmif_nzcv(source, saved, control)?;
         self.cf_inverted = inverted;
@@ -500,11 +500,11 @@ impl FlagState {
         rhs: ValueId,
         ty: Type,
     ) -> Result<ValueId, LiftError> {
-        let saved = block.load_nzcv(source)?;
+        let saved = block.nzcv_select(source, NzcvCondition::CarrySet)?;
         let saved = block.zero_extend(source, saved, Type::I64)?;
         let inverted = self.cf_inverted;
         let value = self.sub(block, source, lhs, rhs, ty)?;
-        let control = RmifControl::new(28, 0b0010)
+        let control = RmifControl::new(63, 0b0010)
             .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
         block.rmif_nzcv(source, saved, control)?;
         self.cf_inverted = inverted;
