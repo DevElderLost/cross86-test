@@ -8772,6 +8772,75 @@ fn audit_regressions_native_execution_afp_and_performance() {
             "FJCVTZS MXCSR flags mismatch for {val:?}"
         );
     }
+
+    // Live M3 Max verification of AFP+RPRES estimate MXCSR cleanliness.
+    let est = &[
+        0x0f, 0x53, 0xc1, // rcpps xmm0, xmm1
+        0x0f, 0x52, 0xd3, // rsqrtps xmm2, xmm3
+        0xf3, 0x0f, 0x53, 0xc1, // rcpss xmm0, xmm1
+        0xf3, 0x0f, 0x52, 0xd3, // rsqrtss xmm2, xmm3
+        0xc3,
+    ];
+    let est_ctx = run_code(
+        est,
+        HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::RPRES,
+        perf_opts,
+        &|c: &mut GuestContext| {
+            c.mxcsr = 0x1f80;
+            let x1: [u32; 4] = [0x0000_0000, 0x8000_0000, 0xbf80_0000, 0x7f80_0001];
+            let x3: [u32; 4] = [0x0000_0000, 0xbf80_0000, 0xff80_0000, 0x7f80_0001];
+            for (i, w) in x1.iter().enumerate() {
+                c.xmm[1][i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            for (i, w) in x3.iter().enumerate() {
+                c.xmm[3][i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+        },
+    );
+    assert_eq!(
+        est_ctx.mxcsr & 0x3f,
+        0,
+        "AFP+RPRES FRECPE/FRSQRTE must not raise MXCSR exception flags"
+    );
+
+    // Live M3 Max verification of FPCR.NEP upper-lane preservation for roundsd/cvtsd2ss/cvtss2sd/cvtsi2sd.
+    let scalar_ops = &[
+        0x66, 0x0f, 0x3a, 0x0b, 0xc1, 0x0b, // roundsd xmm0, xmm1, 0xb
+        0xf2, 0x0f, 0x5a, 0xc1, // cvtsd2ss xmm0, xmm1
+        0xf3, 0x0f, 0x5a, 0xd3, // cvtss2sd xmm2, xmm3
+        0xf2, 0x48, 0x0f, 0x2a, 0xd0, // cvtsi2sd xmm2, rax
+        0xc3,
+    ];
+    let nep_ctx = run_code(
+        scalar_ops,
+        HostFeatures::REQUIRED | HostFeatures::AFP,
+        perf_opts,
+        &|c: &mut GuestContext| {
+            c.gpr[0] = 777;
+            c.xmm[0][0..8].copy_from_slice(&1.5_f64.to_bits().to_le_bytes());
+            c.xmm[0][8..16].copy_from_slice(&0xfeed_face_1234_5678_u64.to_le_bytes());
+            c.xmm[1][0..8].copy_from_slice(&3.75_f64.to_bits().to_le_bytes());
+            c.xmm[2][0..8].copy_from_slice(&2.25_f64.to_bits().to_le_bytes());
+            c.xmm[2][8..16].copy_from_slice(&0xdead_beef_cafe_babe_u64.to_le_bytes());
+            c.xmm[3][0..4].copy_from_slice(&4.5_f32.to_bits().to_le_bytes());
+        },
+    );
+    assert_eq!(
+        u64::from_le_bytes(nep_ctx.xmm[0][8..16].try_into().unwrap_or([0; 8])),
+        0xfeed_face_1234_5678_u64,
+        "roundsd+cvtsd2ss must preserve xmm0[127:64]"
+    );
+    assert_eq!(
+        u64::from_le_bytes(nep_ctx.xmm[2][8..16].try_into().unwrap_or([0; 8])),
+        0xdead_beef_cafe_babe_u64,
+        "cvtss2sd+cvtsi2sd must preserve xmm2[127:64]"
+    );
+    assert_eq!(
+        f64::from_bits(u64::from_le_bytes(
+            nep_ctx.xmm[2][0..8].try_into().unwrap_or([0; 8])
+        )),
+        777.0_f64
+    );
 }
 
 #[test]
@@ -8882,4 +8951,70 @@ fn apple_silicon_hardware_tso_fences_and_jscvt_codegen() {
     );
     assert_eq!(aarch64_asm::enc::xaflag(), 0xD500_403F);
     assert_eq!(aarch64_asm::enc::fjcvtzs(0, 1), 0x1E7E_0020);
+}
+
+#[test]
+fn apple_silicon_afp_rpres_elides_fpsr_guard_and_nep_round_cvt() {
+    // rcpps xmm0, xmm1; rsqrtps xmm2, xmm3; rcpss xmm0, xmm1; rsqrtss xmm2, xmm3; ret
+    let est = &[
+        0x0f, 0x53, 0xc1, // rcpps xmm0, xmm1
+        0x0f, 0x52, 0xd3, // rsqrtps xmm2, xmm3
+        0xf3, 0x0f, 0x53, 0xc1, // rcpss xmm0, xmm1
+        0xf3, 0x0f, 0x52, 0xd3, // rsqrtss xmm2, xmm3
+        0xc3,
+    ];
+    let opts = TranslationOptions::default();
+    let rpres_only = compile_with(
+        est,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::RPRES,
+        opts,
+    );
+    let afp_rpres = compile_with(
+        est,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::RPRES,
+        opts,
+    );
+    let count_fpsr_sysreg = |code: &[u32]| {
+        code.iter()
+            .filter(|&&w| (w & 0xFFDF_FFE0) == 0xD51B_4420) // MRS/MSR FPSR
+            .count()
+    };
+    assert!(
+        count_fpsr_sysreg(rpres_only.code_words()) >= 8,
+        "without AFP, estimates must save/restore FPSR"
+    );
+    assert_eq!(
+        count_fpsr_sysreg(afp_rpres.code_words()),
+        0,
+        "with AFP+RPRES, FRECPE/FRSQRTE must not emit MRS/MSR FPSR"
+    );
+
+    // roundsd xmm0, xmm1, 0xb; cvtsd2ss xmm0, xmm1; cvtss2sd xmm2, xmm3; cvtsi2sd xmm2, rax; ret
+    let scalar_ops = &[
+        0x66, 0x0f, 0x3a, 0x0b, 0xc1, 0x0b, // roundsd xmm0, xmm1, 0xb
+        0xf2, 0x0f, 0x5a, 0xc1, // cvtsd2ss xmm0, xmm1
+        0xf3, 0x0f, 0x5a, 0xd3, // cvtss2sd xmm2, xmm3
+        0xf2, 0x48, 0x0f, 0x2a, 0xd0, // cvtsi2sd xmm2, rax
+        0xc3,
+    ];
+    let base = compile_with(scalar_ops, CompileRequest::new(0x1000), HostFeatures::REQUIRED, opts);
+    let afp = compile_with(
+        scalar_ops,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::AFP,
+        opts,
+    );
+    let count_ins = |code: &[u32]| {
+        code.iter()
+            .filter(|&&w| (w & 0xFFE0_FC00) == 0x6E00_0400)
+            .count()
+    };
+    assert!(count_ins(base.code_words()) >= 4);
+    assert_eq!(
+        count_ins(afp.code_words()),
+        0,
+        "expected 0 INS for roundsd/cvtsd2ss/cvtss2sd/cvtsi2sd under FPCR.NEP"
+    );
 }
