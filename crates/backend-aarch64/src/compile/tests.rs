@@ -8680,4 +8680,206 @@ fn audit_regressions_native_execution_afp_and_performance() {
         &x87_buf[64..74],
         &[0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0xdd, 0xdd, 0xfd, 0x3f]
     );
+
+    // Live M3 Max verification of FPCR.NEP zero-INS scalar FP upper-lane preservation.
+    let scalar_ops = &[
+        0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
+        0xf3, 0x0f, 0x59, 0xc1, // mulss xmm0, xmm1
+        0xf3, 0x0f, 0x5c, 0xc1, // subss xmm0, xmm1
+        0xf3, 0x0f, 0x5d, 0xc1, // minss xmm0, xmm1
+        0xf3, 0x0f, 0x5f, 0xc1, // maxss xmm0, xmm1
+        0xf3, 0x0f, 0x51, 0xc0, // sqrtss xmm0, xmm0
+        0xc3, // ret
+    ];
+    let init_scalar = |c: &mut GuestContext| {
+        c.xmm[0] = [
+            0x00, 0x00, 0x40, 0x40, // 3.0f
+            0x01, 0x00, 0xad, 0xde, // 0xdead0001
+            0x02, 0x00, 0xad, 0xde, // 0xdead0002
+            0x03, 0x00, 0xad, 0xde, // 0xdead0003
+        ];
+        c.xmm[1] = [
+            0x00, 0x00, 0x00, 0x40, // 2.0f
+            0x01, 0x00, 0xef, 0xbe, // 0xbeef0001
+            0x02, 0x00, 0xef, 0xbe, // 0xbeef0002
+            0x03, 0x00, 0xef, 0xbe, // 0xbeef0003
+        ];
+    };
+    let ref_scalar = run_code(scalar_ops, HostFeatures::REQUIRED, perf_opts, &init_scalar);
+    let afp_scalar = run_code(
+        scalar_ops,
+        HostFeatures::REQUIRED | HostFeatures::AFP,
+        perf_opts,
+        &init_scalar,
+    );
+    assert_eq!(afp_scalar.xmm[0], ref_scalar.xmm[0]);
+    assert_eq!(&afp_scalar.xmm[0][4..16], &ref_scalar.xmm[0][4..16]);
+    assert_eq!(
+        &afp_scalar.xmm[0][4..16],
+        &[0x01, 0x00, 0xad, 0xde, 0x02, 0x00, 0xad, 0xde, 0x03, 0x00, 0xad, 0xde]
+    );
+
+    // Live M3 Max verification of guarded FJCVTZS (!FRINTTS && JSCVT) across 22 double edge cases.
+    let cvt_bytes = &[0xf2, 0x0f, 0x2c, 0xc0, 0xc3]; // cvttsd2si eax, xmm0; ret
+    let edge_cases: &[f64] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        42.0,
+        -42.0,
+        1.5,
+        -1.5,
+        2147483647.0,
+        -2147483648.0,
+        2147483648.0,
+        -2147483649.0,
+        -2147483648.5,
+        4294967296.0,
+        -4294967296.0,
+        1e20,
+        -1e20,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        1e-310,
+        -1e-310,
+    ];
+    for &val in edge_cases {
+        let init_val = |c: &mut GuestContext| {
+            c.xmm[0] = [0_u8; 16];
+            c.xmm[0][0..8].copy_from_slice(&val.to_bits().to_le_bytes());
+        };
+        let ref_ctx = run_code(
+            cvt_bytes,
+            HostFeatures::REQUIRED | HostFeatures::FRINTTS,
+            perf_opts,
+            &init_val,
+        );
+        let jscvt_ctx = run_code(
+            cvt_bytes,
+            HostFeatures::REQUIRED | HostFeatures::JSCVT,
+            perf_opts,
+            &init_val,
+        );
+        assert_eq!(
+            jscvt_ctx.gpr[0], ref_ctx.gpr[0],
+            "FJCVTZS mismatch for {val:?}"
+        );
+        assert_eq!(
+            jscvt_ctx.mxcsr & 0x3f,
+            ref_ctx.mxcsr & 0x3f,
+            "FJCVTZS MXCSR flags mismatch for {val:?}"
+        );
+    }
+}
+
+#[test]
+fn apple_silicon_fpcr_nep_eliminates_ins_and_preserves_upper_lanes() {
+    let bytes = &[
+        0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
+        0xf3, 0x0f, 0x59, 0xc1, // mulss xmm0, xmm1
+        0xf3, 0x0f, 0x5c, 0xc1, // subss xmm0, xmm1
+        0xf3, 0x0f, 0x5d, 0xc1, // minss xmm0, xmm1
+        0xf3, 0x0f, 0x5f, 0xc1, // maxss xmm0, xmm1
+        0xf3, 0x0f, 0x51, 0xc0, // sqrtss xmm0, xmm0
+        0xc3, // ret
+    ];
+    let opts = TranslationOptions::default();
+    let without_afp = compile_with(bytes, CompileRequest::new(0x1000), HostFeatures::REQUIRED, opts);
+    let with_afp = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::AFP,
+        opts,
+    );
+    let count_ins = |code: &[u32]| {
+        code.iter()
+            .filter(|&&w| (w & 0xFFE0_FC00) == 0x6E00_0400)
+            .count()
+    };
+    let ins_base = count_ins(without_afp.code_words());
+    let ins_afp = count_ins(with_afp.code_words());
+    assert!(ins_base >= 6, "expected INS without AFP, got {ins_base}");
+    assert_eq!(ins_afp, 0, "expected 0 INS under FPCR.NEP, got {ins_afp}");
+    assert!(
+        with_afp.code_words().len() < without_afp.code_words().len(),
+        "expected smaller code under FPCR.NEP: {} vs {}",
+        with_afp.code_words().len(),
+        without_afp.code_words().len()
+    );
+}
+
+#[test]
+fn apple_silicon_hardware_tso_fences_and_jscvt_codegen() {
+    // lfence; sfence; mfence; ret
+    let fences = &[0x0f, 0xae, 0xe8, 0x0f, 0xae, 0xf8, 0x0f, 0xae, 0xf0, 0xc3];
+    let sw_opts = TranslationOptions {
+        use_hardware_tso: false,
+        ..TranslationOptions::default()
+    };
+    let hw_opts = TranslationOptions {
+        use_hardware_tso: true,
+        ..TranslationOptions::default()
+    };
+    let sw = compile_with(fences, CompileRequest::new(0x1000), HostFeatures::REQUIRED, sw_opts);
+    let hw = compile_with(
+        fences,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::HARDWARE_TSO,
+        hw_opts,
+    );
+    const DMB_ISHLD: u32 = 0xD503_39BF;
+    const DMB_ISHST: u32 = 0xD503_3ABF;
+    const DMB_ISH: u32 = 0xD503_3BBF;
+    const ISB: u32 = 0xD503_3FDF;
+    assert!(sw.code_words().contains(&DMB_ISHLD));
+    assert!(sw.code_words().contains(&DMB_ISHST));
+    assert!(sw.code_words().contains(&DMB_ISH));
+    assert!(
+        !hw.code_words().contains(&DMB_ISHLD),
+        "LFENCE under hardware TSO should use ISB"
+    );
+    assert!(
+        hw.code_words().contains(&ISB),
+        "LFENCE under hardware TSO must emit ISB"
+    );
+    assert!(
+        hw.code_words().contains(&DMB_ISHST),
+        "SFENCE must keep DMB ISHST for STNP"
+    );
+    assert!(
+        hw.code_words().contains(&DMB_ISH),
+        "MFENCE must keep DMB ISH"
+    );
+
+    // cvttsd2si eax, xmm0; ret
+    let cvt = &[0xf2, 0x0f, 0x2c, 0xc0, 0xc3];
+    let jscvt_out = compile_with(
+        cvt,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::JSCVT,
+        sw_opts,
+    );
+    assert!(
+        jscvt_out
+            .code_words()
+            .iter()
+            .any(|&w| (w & 0xFFFF_FC00) == 0x1E7E_0000),
+        "expected guarded FJCVTZS when JSCVT=1 and FRINTTS=0"
+    );
+
+    // Verify M1/M2 APPLE_AFPCR encoding in RuntimeStubs and LDMXCSR
+    let stubs = crate::compile::abi::RuntimeStubs::new(
+        HostFeatures::REQUIRED | HostFeatures::APPLE_AFPCR,
+    );
+    assert!(
+        stubs
+            .words()
+            .iter()
+            .any(|&w| (w & 0xFFFF_FFE0) == 0xD51E_F2A0),
+        "expected MSR S3_6_c15_c2_5 in RuntimeStubs when APPLE_AFPCR=1"
+    );
+    assert_eq!(aarch64_asm::enc::xaflag(), 0xD500_403F);
+    assert_eq!(aarch64_asm::enc::fjcvtzs(0, 1), 0x1E7E_0020);
 }

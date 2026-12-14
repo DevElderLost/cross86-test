@@ -487,8 +487,12 @@ impl<'ctx> BlockCompiler<'ctx> {
         } else {
             options.x87_precision
         };
+        let mut features = self.context.host_features();
+        if options.use_hardware_tso {
+            features |= crate::HostFeatures::HARDWARE_TSO;
+        }
         RuntimeAbi::compile_config(
-            self.context.host_features(),
+            features,
             x87_precision,
             options.runtime_capabilities.interrupt_polling,
             options.runtime_capabilities.callret_guard_pages,

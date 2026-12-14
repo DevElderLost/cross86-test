@@ -1193,6 +1193,34 @@ impl LowerCtx<'_, '_, '_> {
             return emit_fp_to_signed(self.writer(), operation.size(), width, dst, rounded);
         }
 
+        // Guarded FEAT_JSCVT fast path for CVTTSD2SI r32, xmm when FRINTTS is absent:
+        // FJCVTZS sets PSTATE.Z=1 iff Dn is an exact signed 32-bit integer in
+        // [-2^31, 2^31-1] (excluding -0.0, NaN, +/-Inf, fractions, subnormals, overflow)
+        // with zero FPSR exceptions. On Z=0 we restore FPSR and fall through to the exact
+        // x86 0x8000_0000 / truncation slow path.
+        let jscvt_fast_done = if width == Width::W32
+            && operation.size() == FpSize::F64
+            && operation.rounding() == FpRoundingMode::TowardZero
+            && self
+                .emitter
+                .config
+                .features
+                .contains(Aarch64Features::JSCVT)
+        {
+            let checkpoint = self.scratch.checkpoint();
+            let saved_fpsr = self.scratch.take()?;
+            jit!(self.writer(); mrs X(saved_fpsr.index()), S3_3_C4_C4_1)?;
+            self.writer()
+                .emit_word(enc::fjcvtzs(dst.index().into(), input.index().into()))?;
+            let branch = self.writer().pos();
+            self.writer().emit_word(enc::b_cond(0, 0))?;
+            jit!(self.writer(); msr S3_3_C4_C4_1, X(saved_fpsr.index()))?;
+            self.scratch.restore(checkpoint);
+            Some(branch)
+        } else {
+            None
+        };
+
         let input = match operation.rounding() {
             FpRoundingMode::TowardZero => input,
             FpRoundingMode::Current => {
@@ -1223,7 +1251,12 @@ impl LowerCtx<'_, '_, '_> {
             input,
         )?;
         emit_constant(self.writer(), width, bits, signed_indefinite(width))?;
-        emit_valid_or_indefinite(self.writer(), width, dst, bits)
+        emit_valid_or_indefinite(self.writer(), width, dst, bits)?;
+        if let Some(branch) = jscvt_fast_done {
+            let done = self.writer().pos();
+            patch_relocation(self.writer(), branch, done, BranchRelocKind::BCond19)?;
+        }
+        Ok(())
     }
 
     pub(in crate::compile::lower) fn fp_compare(
