@@ -137,8 +137,13 @@ pub fn host_features(is_wine: bool) -> HostFeatures {
         | HostFeatures::BMI2
         | HostFeatures::FMA3
         | HostFeatures::RDRAND;
-    features.remove(HostFeatures::AFP);
-    if is_wine && features.contains(HostFeatures::RCPC2) {
+    // Hosts supporting the EL1 feature query ABI report real Apple Silicon / host
+    // capabilities directly; avoid falling back to Arm Cortex erratum 3877900
+    // workarounds when /proc/cpuinfo is absent.
+    if is_wine
+        && features.contains(HostFeatures::RCPC2)
+        && !windows_aarch64::has_el1_host_features()
+    {
         features |= wine_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR);
     }
     features

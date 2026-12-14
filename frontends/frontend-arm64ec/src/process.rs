@@ -71,12 +71,17 @@ pub fn initialize() -> &'static Process {
     PROCESS.call_once(|| {
         let platform = ntdll::code_heap_platform();
         let is_wine = ntdll::uses_wine_synchronous_notifications();
-        let features = host_features(is_wine);
+        let mut features = host_features(is_wine);
         crate::sha256::set_hardware_sha2(features.contains(HostFeatures::SHA));
         let resolved =
             resolve_process_config(is_wine).unwrap_or_else(|error| failure::configuration(&error));
         let config = resolved.config;
         let options = config.translation;
+        if options.use_hardware_tso {
+            features |= HostFeatures::HARDWARE_TSO;
+        } else {
+            features.remove(HostFeatures::HARDWARE_TSO);
+        }
         if is_wine && !options.use_hardware_tso {
             ntdll::set_unix_env_if_unset(c"tu_override_uncached_as_cache_coherent", c"true");
         }
