@@ -849,7 +849,7 @@ fn push_hex_utf16(dst: &mut Vec<u16>, mut value: usize) {
 }
 
 pub fn debug_print(message: &str) {
-    if let Some(output) = export(b"__wine_dbg_output") {
+    if let Some(output) = crate::call_checker::native_ntdll_export(b"__wine_dbg_output") {
         let output: unsafe extern "C" fn(*const u8) -> i32 =
             unsafe { core::mem::transmute(output) };
         const PREFIX: &[u8] = b"cross86: ";
