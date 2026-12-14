@@ -480,7 +480,9 @@ pub(super) fn write_guest_context(
         | ((rflags & RFLAGS_CF != 0) as u32) << 29
         | ((rflags & RFLAGS_ZF != 0) as u32) << 30
         | ((rflags & RFLAGS_SF != 0) as u32) << 31;
-    native.fpcr = fpcr;
+    // Never leak FEAT_AFP bits (FPCR.FIZ | FPCR.AH | FPCR.NEP = bits [2:0])
+    // into native ARM64EC exception/suspend contexts.
+    native.fpcr = fpcr & !0x7;
     native.fpsr = fpsr;
 }
 

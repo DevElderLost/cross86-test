@@ -217,18 +217,26 @@ impl LowerCtx<'_, '_, '_> {
                 emit_packed(writer, operation, dst, lhs, rhs)
             }),
             FpBinaryForm::Scalar => {
-                if self.can_write_scalar_zero_upper(
-                    result,
-                    lhs_value,
-                    operation.size(),
-                    afp.then_some(lhs_value),
-                ) {
+                if afp {
+                    // Under FEAT_AFP (FPCR.AH=1, FPCR.NEP=1), 2-source scalar FP
+                    // instructions (fadd/fsub/fmul/fdiv/fmin/fmax) copy upper
+                    // lanes [127:32]/[127:64] directly from Vn (lhs) into Vd,
+                    // eliminating scalar scratch + INS for every x86 scalar op.
+                    if self.needed(result) {
+                        let (dst, spill) = self.output_vector(result)?;
+                        emit_scalar(self.writer(), operation, dst, lhs, rhs, true)?;
+                        return self.finish_vector(dst, spill);
+                    }
+                    let scalar = self.vector_scratch.take()?;
+                    return emit_scalar(self.writer(), operation, scalar, lhs, rhs, true);
+                }
+                if self.can_write_scalar_zero_upper(result, lhs_value, operation.size(), None) {
                     let (dst, spill) = self.output_vector(result)?;
-                    emit_scalar(self.writer(), operation, dst, lhs, rhs, afp)?;
+                    emit_scalar(self.writer(), operation, dst, lhs, rhs, false)?;
                     return self.finish_vector(dst, spill);
                 }
                 let scalar = self.vector_scratch.take()?;
-                emit_scalar(self.writer(), operation, scalar, lhs, rhs, afp)?;
+                emit_scalar(self.writer(), operation, scalar, lhs, rhs, false)?;
                 if !self.needed(result) {
                     return Ok(());
                 }
@@ -611,12 +619,20 @@ impl LowerCtx<'_, '_, '_> {
         let rhs = self.input_vector(rhs)?;
         let addend = self.input_vector(addend)?;
         self.check_fp_inputs(operation.size(), &[lhs, rhs, addend], 1)?;
-        if self.can_write_scalar_zero_upper(
-            result,
-            merge,
-            operation.size(),
-            afp.then_some(addend_value),
-        ) {
+        // Under FEAT_AFP (FPCR.NEP=1), 3-source scalar FMA (fmadd/fmsub/fnmadd/fnmsub)
+        // copies upper lanes directly from Va (addend) into Vd.
+        let nep_matches_addend = afp
+            && self.needed(result)
+            && self.emitter.superblock.resolve_alias(merge)
+                == self.emitter.superblock.resolve_alias(addend_value);
+        if nep_matches_addend
+            || self.can_write_scalar_zero_upper(
+                result,
+                merge,
+                operation.size(),
+                afp.then_some(addend_value),
+            )
+        {
             let (dst, spill) = self.output_vector(result)?;
             emit_scalar_fma(self.writer(), operation, dst, lhs, rhs, addend)?;
             return self.finish_vector(dst, spill);
@@ -648,6 +664,25 @@ impl LowerCtx<'_, '_, '_> {
             |ctx, dst| emit_scalar_sqrt(&mut ctx.emitter.writer, size, dst, input),
         )? {
             return Ok(());
+        }
+        // Under FEAT_AFP (FPCR.NEP=1), 1-source scalar fsqrt preserves upper lanes
+        // of Vd directly. If dst already holds merge (or doesn't alias input), skip INS.
+        if self.emitter.config.features.contains(Aarch64Features::AFP) && self.needed(result) {
+            let checkpoint = self.vector_scratch.checkpoint();
+            let merge_reg = self.input_vector(merge)?;
+            let (dst, spill) = self.output_vector(result)?;
+            if dst == merge_reg {
+                emit_scalar_sqrt(&mut self.emitter.writer, size, dst, input)?;
+                self.vector_scratch.restore(checkpoint);
+                return self.finish_vector(dst, spill);
+            }
+            if dst != input {
+                emit_move(&mut self.emitter.writer, dst, merge_reg)?;
+                emit_scalar_sqrt(&mut self.emitter.writer, size, dst, input)?;
+                self.vector_scratch.restore(checkpoint);
+                return self.finish_vector(dst, spill);
+            }
+            self.vector_scratch.restore(checkpoint);
         }
         let scalar = self.vector_scratch.take()?;
         emit_scalar_sqrt(&mut self.emitter.writer, size, scalar, input)?;
@@ -695,6 +730,23 @@ impl LowerCtx<'_, '_, '_> {
             )?
         {
             return Ok(());
+        }
+        if afp && step.is_none() {
+            let checkpoint = self.vector_scratch.checkpoint();
+            let merge_reg = self.input_vector(merge)?;
+            let (dst, spill) = self.output_vector(result)?;
+            if dst == merge_reg || dst != input {
+                if dst != merge_reg {
+                    emit_move(&mut self.emitter.writer, dst, merge_reg)?;
+                }
+                let saved_fpsr = self.scratch.take()?;
+                jit!(self.writer(); mrs X(saved_fpsr.index()), S3_3_C4_C4_1)?;
+                emit_scalar_estimate(self.writer(), kind, dst, input, None)?;
+                jit!(self.writer(); msr S3_3_C4_C4_1, X(saved_fpsr.index()))?;
+                self.vector_scratch.restore(checkpoint);
+                return self.finish_vector(dst, spill);
+            }
+            self.vector_scratch.restore(checkpoint);
         }
         let scalar = self.vector_scratch.take()?;
         let saved_fpsr = self.scratch.take()?;
