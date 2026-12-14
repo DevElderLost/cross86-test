@@ -170,10 +170,15 @@ impl<'ctx> BlockCompiler<'ctx> {
             if address_mode == AddressMode::Compact {
                 aarch64_ir::reuse_guest_addresses(&mut ir);
             }
-            aarch64_ir::optimize_pooled(
+            aarch64_ir::optimize_pooled_with_apflg(
                 &mut ir,
                 &buffers.ir,
                 self.context.translation_options().semantics.precise_faults,
+                self.context.host_features().contains(
+                    crate::HostFeatures::APPLE_APFLG
+                        | crate::HostFeatures::FLAGM
+                        | crate::HostFeatures::FLAGM2,
+                ),
             );
             let optimized_at = read_counter(timed);
             let guard = self.entry_guard(request, &decoded)?;
@@ -417,6 +422,11 @@ impl<'ctx> BlockCompiler<'ctx> {
                 x87_precision_guard: dynamic_x87.then_some(!reduced_x87),
                 x87_fast_stack,
                 x87_fast_stack_ext80,
+                hardware_apflg: self.context.host_features().contains(
+                    crate::HostFeatures::APPLE_APFLG
+                        | crate::HostFeatures::FLAGM
+                        | crate::HostFeatures::FLAGM2,
+                ),
             },
             blocks.as_slice(),
             &buffers.ir,

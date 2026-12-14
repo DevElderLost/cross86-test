@@ -696,6 +696,13 @@ impl Aarch64Features {
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
+
+    #[must_use]
+    pub const fn has_apple_apflg(self) -> bool {
+        self.contains(Self::APPLE_APFLG)
+            && self.contains(Self::FLAGM)
+            && self.contains(Self::FLAGM2)
+    }
 }
 
 impl CompileConfig {
@@ -842,10 +849,14 @@ impl CompileConfig {
         reserve_result: bool,
     ) -> Result<Self, CompileError> {
         let native_flags = bindings.flags();
-        let fixed_gprs = bindings
-            .fixed_gprs()
-            .with(native_flags.pf())
-            .with(native_flags.af());
+        let fixed_gprs = if self.features.has_apple_apflg() {
+            bindings.fixed_gprs()
+        } else {
+            bindings
+                .fixed_gprs()
+                .with(native_flags.pf())
+                .with(native_flags.af())
+        };
         let mut unavailable_gprs = self.gprs.scratch.with(self.state_base);
         if reserve_result {
             unavailable_gprs.insert(self.result);

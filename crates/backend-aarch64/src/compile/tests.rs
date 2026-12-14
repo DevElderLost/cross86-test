@@ -8448,6 +8448,7 @@ fn audit_regressions_native_execution_afp_and_performance() {
 
     for features in [
         HostFeatures::empty(),
+        HostFeatures::RPRES,
         HostFeatures::AFP,
         HostFeatures::AFP | HostFeatures::RPRES,
     ] {
@@ -8680,6 +8681,44 @@ fn audit_regressions_native_execution_afp_and_performance() {
         &x87_buf[64..74],
         &[0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0xdd, 0xdd, 0xfd, 0x3f]
     );
+
+    // FEAT_RPRES without FEAT_AFP must still emit Newton-Raphson refinement so
+    // RCPPS/RSQRTPS stay within x86's 1.5 * 2^-12 relative error bound.
+    let inputs = [1.3_f32, 3.0_f32, 7.0_f32, 13.7_f32];
+    let limit = 1.5_f32 / 4096.0_f32;
+    // movups xmm0, [rdi]; rcpps xmm1, xmm0; rsqrtps xmm2, xmm0;
+    // movups [rdi+16], xmm1; movups [rdi+32], xmm2; ret
+    let rcp_code = &[
+        0x0f, 0x10, 0x07, 0x0f, 0x53, 0xc8, 0x0f, 0x52, 0xd0, 0x0f, 0x11, 0x4f, 0x10, 0x0f, 0x11,
+        0x57, 0x20, 0xc3,
+    ];
+    for features in [
+        HostFeatures::empty(),
+        HostFeatures::RPRES,
+        HostFeatures::AFP,
+        HostFeatures::AFP | HostFeatures::RPRES,
+    ] {
+        let mut buf = [0.0_f32; 12];
+        buf[0..4].copy_from_slice(&inputs);
+        let ptr = buf.as_mut_ptr() as u64;
+        run_code(rcp_code, features, perf_opts, &|c| {
+            c.gpr[Gpr::Rdi.index()] = ptr;
+        });
+        for i in 0..4 {
+            let exact_rcp = 1.0_f32 / inputs[i];
+            let err_rcp = (buf[4 + i] - exact_rcp).abs() / exact_rcp;
+            assert!(
+                err_rcp <= limit,
+                "RCPPS lane {i} with {features:?}: err={err_rcp} > {limit}"
+            );
+            let exact_rsqrt = 1.0_f32 / inputs[i].sqrt();
+            let err_rsqrt = (buf[8 + i] - exact_rsqrt).abs() / exact_rsqrt;
+            assert!(
+                err_rsqrt <= limit,
+                "RSQRTPS lane {i} with {features:?}: err={err_rsqrt} > {limit}"
+            );
+        }
+    }
 
     // Live M3 Max verification of FPCR.NEP zero-INS scalar FP upper-lane preservation.
     let scalar_ops = &[
